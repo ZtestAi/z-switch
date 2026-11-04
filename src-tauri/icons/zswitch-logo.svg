@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <!-- z-switch 图标源文件：断环 + 带滑块的 Z。用 `npm run tauri icon src-tauri/icons/zswitch-logo.svg` 生成全套图标 -->
+  <rect width="256" height="256" rx="58" fill="#0b8a76"/>
+  <circle cx="128" cy="128" r="96" fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round"
+          stroke-dasharray="118 32.8" stroke-dashoffset="59" transform="rotate(-45 128 128)"/>
+  <g fill="none" stroke="#fff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M90 94h76M90 162h76"/>
+    <path d="M162 96 94 160"/>
+  </g>
+  <circle cx="94" cy="160" r="22" fill="#fff"/>
+  <circle cx="94" cy="160" r="9" fill="#0b8a76"/>
+</svg>
