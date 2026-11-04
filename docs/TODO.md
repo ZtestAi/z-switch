@@ -64,8 +64,24 @@
 - [x] 移除 ztest.ai 验真预留；`npm audit fix`；CI Node 升级到 22
 - [x] LICENSE 合并为标准 MIT 格式（GitHub 可识别），README 增加英文简介与 Star History
 
-### 未发布
+### v0.5.0（未发布）
 
+- [x] **界面焕新**：主区拆为「当前生效」面板 + 其它供应商列表行；延迟改为信号格 + 毫秒 + 迷你趋势线（本次运行内最近 8 次，不落盘）；列表行次要操作悬停 / 聚焦时出现；顶栏合并「批量管理 / 全部测速 / 添加供应商」；状态栏路由开关改为「直连 | 本地路由」分段控件；侧栏默认 220px、客户端图标带识别色；强调色改为偏青的「真测青」，灰阶带青色偏，等宽字体随包内置 JetBrains Mono
+- [x] **设置页与表单**：设置项改为分区分组列表（不再每行一张卡片），页签 / 表单模式 / 代理三选一统一为小号分段控件；API Key 写入变量改为标签右侧下拉；四档模型两列排布，`[1M]` 复选框仅在填入非 5.x 模型名时出现；确认类主按钮统一为墨色
+- [x] **新 Logo**：断环 + 带滑块的 Z，源文件 `src-tauri/icons/zswitch-logo.svg`，`tauri icon` 生成全套图标，安装器图标改用 `icon.ico`
+- [x] **CI**：新增 `check.yml`，push / PR 跑 `tsc + vite build`、`cargo clippy -D warnings`、`cargo test`
+- [x] **代码审查修复（配置安全）**：
+  - 启动时不再把 `current = None`（恢复原始 / 删除当前项后的刻意状态）改回官方账号，否则会把官方基线写进 live 覆盖刚恢复的配置
+  - `providers.json` 解析失败时先备份到 `backups/` 再改用空数据，不再直接覆盖
+  - 老 manifest 未补采 grok 快照时拒绝恢复 Grok（原来会删掉用户现有 `~/.grok/config.toml`）
+  - Codex 回填：live `auth.json` 没有非空 `OPENAI_API_KEY` 时（如刚 `codex login`）保留卡片原密钥，不再用空值覆盖
+  - 官方账号基线清理 `config.toml`：识别带行尾注释的 `model_provider`；只处理顶层，不再误删 `[profiles.*]` 里的 `model_provider`
+  - 写 Codex 双文件 / 恢复原始时，回滚快照区分「文件不存在」与「读取失败」，避免误删 `auth.json`
+  - 恢复 Codex 原始配置后的 wire_api 修正与 `.env` 清理改为 best-effort，不再让已完成的恢复返回错误
+  - `manifest.json` 损坏但快照文件还在时自动重建清单（坏文件移至 `manifest.broken-*.json`）
+  - 悬空 `order` 条目清理计入 changed；导入扫描复用 `toml_string`
+  - 界面：生效面板补回「删除」入口；`[1M]` 复选框改按主版本号判断 5.x；API Key 下拉移出 label；单个删除同步清理运行期状态；延迟信号格加读屏文字
+- [ ] *待真机验证*：Claude Code 经 env 代理访问官方账号；Claude 桌面版随切换生效
 - [x] **供应商批量删除**：列表「批量管理」勾选后一次删除；官方账号与当前生效项不可勾选，后端整批校验（任一不合法整批拒绝），不改动电脑上的生效配置
 - [x] **网络代理（Claude Code / Codex）**：全局默认（设置 → 常规）+ 供应商单独设置（跟随全局 / 自定义 / 不使用，单独设置优先，官方账号卡片也可设置）
   - 直连：Claude 注入 `settings.json` 的 `HTTPS_PROXY` 等 env（回填时剔除，不污染供应商数据；供应商 env 已有用户自己的代理变量时不注入）；Codex 写 `~/.codex/.env` 中 z-switch 托管区块（保留用户自己的行，空文件自动删除；无需代理时不改动该文件）
