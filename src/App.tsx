@@ -211,10 +211,46 @@ function healthText(kind: HealthKind): string {
   return kind === "full" ? "正常" : kind === "ok" ? "偏慢" : kind === "bad" ? "异常" : "未测";
 }
 
+// 本次运行内保留的测速历史条数（只在内存，不落盘）
+const LAT_HISTORY = 8;
+
+/** 信号格：按健康等级点亮 1~4 格 */
+function SignalBars({ kind }: { kind: HealthKind }) {
+  return (
+    <span className={"sig " + kind} aria-hidden="true">
+      <i /><i /><i /><i />
+    </span>
+  );
+}
+
+/** 最近几次测速的迷你趋势线；不足 2 个点不画 */
+function Sparkline({ values }: { values?: number[] }) {
+  if (!values || values.length < 2) return null;
+  const w = 56;
+  const h = 16;
+  const max = Math.max(...values);
+  const min = Math.min(...values);
+  const span = max - min || 1;
+  const pts = values.map((v, i) => [
+    (i / (values.length - 1)) * (w - 4) + 2,
+    h - 3 - ((v - min) / span) * (h - 6),
+  ]);
+  const d = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+  const [lx, ly] = pts[pts.length - 1];
+  return (
+    <svg className="spark" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+      <path d={d} fill="none" stroke="currentColor" strokeOpacity=".45" strokeWidth="1.3" strokeLinejoin="round" />
+      <circle cx={lx.toFixed(1)} cy={ly.toFixed(1)} r="2" fill="currentColor" />
+    </svg>
+  );
+}
+
 // 侧栏可拖拽宽度（本地持久化）
-const SIDEBAR_MIN = 220;
-const SIDEBAR_MAX = 460;
-const SIDEBAR_DEFAULT = 264;
+const SIDEBAR_MIN = 196;
+const SIDEBAR_MAX = 400;
+const SIDEBAR_DEFAULT = 220;
+// 默认宽度调窄后换了存储键，避免沿用旧默认值
+const SIDEBAR_STORAGE_KEY = "zsw.sidebarW.v2";
 
 export default function App() {
   const [root, setRoot] = useState<Root | null>(null);
@@ -222,6 +258,7 @@ export default function App() {
   rootRef.current = root;
   const [tab, setTab] = useState<AppType>("claude");
   const [lat, setLat] = useState<Record<string, Lat>>({});
+  const [latHist, setLatHist] = useState<Record<string, number[]>>({});
   const [modal, setModal] = useState<null | { edit?: Provider }>(null);
   const [streamModal, setStreamModal] = useState<null | { app: AppType; provider: Provider }>(null);
   const [proxyModal, setProxyModal] = useState<null | { app: AppType; provider: Provider }>(null);
@@ -260,7 +297,7 @@ export default function App() {
   const dragSourceRef = useRef<string | null>(null);
   const dropTargetRef = useRef<DropTarget | null>(null);
   const [sidebarW, setSidebarW] = useState<number>(() => {
-    const v = Number(localStorage.getItem("zsw.sidebarW"));
+    const v = Number(localStorage.getItem(SIDEBAR_STORAGE_KEY));
     return Number.isFinite(v) && v >= SIDEBAR_MIN && v <= SIDEBAR_MAX ? v : SIDEBAR_DEFAULT;
   });
   const lastWRef = useRef(sidebarW);
@@ -613,6 +650,17 @@ export default function App() {
     const isActive = data?.current === p.id;
     const remove = (mode?: ActiveDeleteMode) => {
       setConfirm(null);
+      // 同步清掉该供应商的运行期状态（延迟 / 测速历史 / 真实测试结果）
+      const key = `${tab}:${p.id}`;
+      const drop = <T,>(m: Record<string, T>) => {
+        if (!(key in m)) return m;
+        const next = { ...m };
+        delete next[key];
+        return next;
+      };
+      setLat(drop);
+      setLatHist(drop);
+      setStreamResults(drop);
       run(deleteProvider(tab, p.id, mode), `已删除 ${p.name}`);
     };
 
@@ -681,6 +729,7 @@ export default function App() {
               return next;
             };
             setLat(drop);
+            setLatHist(drop);
             setStreamResults(drop);
             exitSelecting();
             pushToast("success", `已删除 ${ids.length} 个供应商`);
@@ -792,6 +841,11 @@ export default function App() {
       .catch((e) => pushToast("error", String(e)));
   }
 
+  function recordLatency(key: string, ms: number) {
+    setLat((m) => ({ ...m, [key]: { ms } }));
+    setLatHist((m) => ({ ...m, [key]: [...(m[key] ?? []), ms].slice(-LAT_HISTORY) }));
+  }
+
   async function speedtestAll() {
     for (const p of ordered) {
       if (isOfficialProvider(p)) continue;
@@ -804,7 +858,7 @@ export default function App() {
       setLat((m) => ({ ...m, [key]: { loading: true } }));
       try {
         const ms = await speedtest(url, proxyOf(tab, p));
-        setLat((m) => ({ ...m, [key]: { ms } }));
+        recordLatency(key, ms);
       } catch {
         setLat((m) => ({ ...m, [key]: { err: true } }));
       }
@@ -821,10 +875,20 @@ export default function App() {
     setLat((m) => ({ ...m, [key]: { loading: true } }));
     try {
       const ms = await speedtest(url, proxyOf(tab, p));
-      setLat((m) => ({ ...m, [key]: { ms } }));
+      recordLatency(key, ms);
     } catch {
       setLat((m) => ({ ...m, [key]: { err: true } }));
     }
+  }
+
+  function copyText(text: string, label: string) {
+    if (!navigator.clipboard) {
+      pushToast("error", `当前环境不支持剪贴板，请手动复制${label}`);
+      return;
+    }
+    navigator.clipboard.writeText(text)
+      .then(() => pushToast("success", `已复制${label}`))
+      .catch(() => pushToast("error", `复制${label}失败`));
   }
 
   function clearSortState() {
@@ -914,12 +978,12 @@ export default function App() {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     document.body.style.cursor = "";
     document.body.style.userSelect = "";
-    localStorage.setItem("zsw.sidebarW", String(lastWRef.current));
+    localStorage.setItem(SIDEBAR_STORAGE_KEY, String(lastWRef.current));
   }
   function onResizeReset() {
     lastWRef.current = SIDEBAR_DEFAULT;
     setSidebarW(SIDEBAR_DEFAULT);
-    localStorage.setItem("zsw.sidebarW", String(SIDEBAR_DEFAULT));
+    localStorage.setItem(SIDEBAR_STORAGE_KEY, String(SIDEBAR_DEFAULT));
   }
 
   const existingIds = data ? Object.keys(data.providers) : [];
@@ -934,6 +998,10 @@ export default function App() {
   const idleSec = appLastActivity > 0 ? Math.max(0, Math.floor((nowTs - appLastActivity) / 1000)) : null;
   const proxyActive = routedForTab && (appInFlight > 0 || (idleSec != null && idleSec < 10));
   const currentName = data?.current ? data.providers[data.current]?.name ?? null : null;
+  // 「当前生效」面板：非批量管理时把生效项从列表里拎到主区顶部
+  const activeProvider = data?.current ? ordered.find((p) => p.id === data.current) ?? null : null;
+  const showHero = !selecting && activeProvider != null;
+  const directTarget = tab === "claude" ? "~/.claude/settings.json" : tab === "codex" ? "~/.codex/config.toml 与 auth.json" : "~/.grok/config.toml";
   const activeSegments: string[] = [];
   if (appInFlight > 0) activeSegments.push(`${appInFlight} 进行中`);
   if (appRate >= 1) activeSegments.push(`~${appRate} 次/分`);
@@ -964,7 +1032,7 @@ export default function App() {
                   className={"citem" + (page === "providers" && tab === c.key ? " sel" : "")}
                   onClick={() => { setTab(c.key); setPage("providers"); }}
                 >
-                  <span className="cico">{c.icon}</span>
+                  <span className={"cico " + c.key}>{c.icon}</span>
                   <span className="cbody">
                     <span className="cname">{c.label}</span>
                     <span className="csub">
@@ -1028,9 +1096,28 @@ export default function App() {
         />
         <div className="topbar">
           <div className="tb-drag" data-tauri-drag-region>
-            <span className="crumb"><b>{page === "settings" ? "设置" : clientLabel}</b></span>
+            <span className="crumb">
+              <b>{page === "settings" ? "设置" : clientLabel}</b>
+              {page === "providers" && ordered.length > 0 && (
+                <span className="crumb-sub">{selecting ? `批量管理 · 已选 ${selectedIds.length}` : `${ordered.length} 个供应商`}</span>
+              )}
+            </span>
           </div>
           <div className="topbar-actions">
+            {page === "providers" && !selecting && ordered.length > 0 && (
+              <>
+                <button
+                  className="tbtn"
+                  onClick={() => setSelecting(true)}
+                  disabled={selectableIds.length === 0}
+                  title={selectableIds.length === 0 ? "没有可批量删除的供应商（官方账号与正在使用的供应商除外）" : "勾选多个供应商批量删除"}
+                >
+                  <CheckIcon />批量管理
+                </button>
+                <button className="tbtn" onClick={speedtestAll} title="对本页全部供应商测速"><BoltIcon />全部测速</button>
+                <button className="tbtn primary" onClick={() => setModal({})}><PlusIcon />添加供应商</button>
+              </>
+            )}
             <WindowControls />
           </div>
         </div>
@@ -1058,9 +1145,8 @@ export default function App() {
           />
         ) : (
         <>
-        <div className={"list-header" + (selecting ? " selecting" : "")}>
-          {selecting ? (
-            <>
+        {selecting && (
+        <div className="list-header selecting">
               <label className="lh-title lh-check">
                 <input
                   type="checkbox"
@@ -1080,25 +1166,8 @@ export default function App() {
                 </button>
                 <button className="btn" onClick={exitSelecting}>完成</button>
               </div>
-            </>
-          ) : (
-            <>
-              <span className="lh-title">供应商 <b>{ordered.length}</b></span>
-              <div className="lh-actions">
-                <button
-                  className="btn"
-                  onClick={() => setSelecting(true)}
-                  disabled={selectableIds.length === 0}
-                  title={selectableIds.length === 0 ? "没有可批量删除的供应商（官方账号与正在使用的供应商除外）" : "勾选多个供应商批量删除"}
-                >
-                  <CheckIcon />批量管理
-                </button>
-                <button className="btn" onClick={speedtestAll}><BoltIcon />全部测速</button>
-                <button className="btn primary" onClick={() => setModal({})}><PlusIcon />添加供应商</button>
-              </div>
-            </>
-          )}
         </div>
+        )}
         <div className={"list" + (dragId ? " sorting" : "") + (selecting ? " selecting" : "")}>
           {ordered.length === 0 ? (
             <div className="empty">
@@ -1111,15 +1180,117 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <div className="plist-box">
+            <>
+            {showHero && activeProvider && (() => {
+              const p = activeProvider;
+              const official = isOfficialProvider(p);
+              const url = summarizeUrl(p);
+              const key = `${tab}:${p.id}`;
+              const l = lat[key];
+              const kind = healthKind(tab, p);
+              const sr = streamResults[key];
+              const pProxy = proxyOf(tab, p);
+              const testText = !sr ? "未测试"
+                : sr.status === "success" ? "通过"
+                : sr.status === "warning" ? "可用 · 非流式"
+                : "失败";
+              const testSub = sr?.status === "success" || sr?.status === "warning"
+                ? [sr.firstTokenMs != null ? `首字 ${sr.firstTokenMs}ms` : "", sr.totalMs != null ? `总 ${sr.totalMs}ms` : ""].filter(Boolean).join(" · ") || "流式 Hi 请求"
+                : sr?.status === "error" ? "上次调用失败" : "发送最小流式 Hi 请求";
+              return (
+                <section className="hero-sec">
+                  <div className="sec-head">
+                    <h3>当前生效</h3>
+                    <span className="hint">{routedForTab ? "本地路由开启 · 切换其它供应商即时生效" : "直连 · 切换其它供应商后需重启客户端"}</span>
+                  </div>
+                  <div className="hero">
+                    <div className="hero-top">
+                      <span className="hero-ava">{initials(p.name)}</span>
+                      <div className="hero-who">
+                        <div className="hero-name">
+                          <span className="hero-title">{p.name}</span>
+                          <span className="pill live"><span className="d" />正在生效</span>
+                          {official && <span className="badge">官方账号</span>}
+                          {pProxy && (
+                            <span className="badge proxy" title={`网络代理：${displayProxy(pProxy)}${p.meta?.proxy ? "（单独设置）" : "（全局默认）"}`}>代理</span>
+                          )}
+                        </div>
+                        <div className="hero-url">
+                          {official ? (
+                            <span>使用本机 {clientLabel} 登录 · 提供全部模型</span>
+                          ) : (
+                            <>
+                              <span className="mono" title={url}>{url || "—"}</span>
+                              {url && (
+                                <button className="hero-cp" onClick={() => copyText(url, "地址")} title="复制地址" aria-label="复制地址"><CopyIcon /></button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <div className="hero-actions">
+                        {official ? (
+                          supportsNetworkProxy(tab) && (
+                            <button className={"mini-ic" + (p.meta?.proxy ? " proxy-set" : "")} onClick={() => setProxyModal({ app: tab, provider: p })} title="网络代理" aria-label={`网络代理 ${p.name}`}><GlobeIcon /></button>
+                          )
+                        ) : (
+                          <>
+                            <button className={"mini-ic" + (sr ? ` test-${sr.status}` : "")} onClick={() => setStreamModal({ app: tab, provider: p })} title="真实流式测试" aria-label={`真实流式测试 ${p.name}`}>
+                              {sr?.status === "success" ? <CheckIcon /> : sr?.status === "warning" || sr?.status === "error" ? <AlertIcon /> : <MessageIcon />}
+                            </button>
+                            <button className={"mini-ic" + (l?.loading ? " spin" : "")} onClick={() => speedtestOne(p)} disabled={l?.loading} title="测速" aria-label={`测速 ${p.name}`}>
+                              {l?.loading ? <RefreshIcon /> : <BoltIcon />}
+                            </button>
+                            <button className="mini-ic" onClick={() => setModal({ edit: p })} title="编辑" aria-label={`编辑 ${p.name}`}><EditIcon /></button>
+                            <button className="mini-ic copy" onClick={() => onCopyProvider(p)} title="复制" aria-label={`复制 ${p.name}`}><CopyIcon /></button>
+                            <button className="mini-ic danger" onClick={() => onDelete(p)} title="删除（可选择恢复原始配置或仅移出列表）" aria-label={`删除 ${p.name}`}><TrashIcon /></button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    {/* 一行元信息：模式 · 延迟 · 真实测试 · 模型 */}
+                    <div className="hero-meta">
+                      <span className="hm" title={routedForTab ? `经本地路由 127.0.0.1:${proxyPort}/${tab} 转发` : `直接写入 ${directTarget}`}>
+                        <span className={"badge mode" + (routedForTab ? " green" : "")}>{routedForTab ? "路由" : "直连"}</span>
+                      </span>
+                      {official ? (
+                        <span className="hm"><b className="good">本机登录</b><span>{tab === "codex" ? "切走前自动保存登录态" : "全部模型由客户端决定"}</span></span>
+                      ) : (
+                        <>
+                          <span className={"hm health " + kind} title={healthText(kind) + (latHist[key]?.length ? ` · 近 ${latHist[key].length} 次` : "")}>
+                            <SignalBars kind={kind} /><span className="mono">{latText(l)}</span>
+                          </span>
+                          <span className="hm" title={testSub}>
+                            <span>真实测试</span>
+                            <b className={sr?.status === "success" ? "good" : sr?.status === "warning" ? "ok" : sr?.status === "error" ? "bad" : ""}>{testText}</b>
+                            {(sr?.status === "success" || sr?.status === "warning") && sr.firstTokenMs != null && <span className="mono">首字 {sr.firstTokenMs}ms</span>}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              );
+            })()}
+
+            {showHero && ordered.length > 1 && (
+              <div className="sec-head">
+                <h3>其它供应商</h3>
+                <span className="hint">按住头像拖拽排序 · 悬停显示更多操作</span>
+              </div>
+            )}
+            {(!showHero || ordered.length > 1) && (
+            <div className={"plist-box" + (showHero ? " under-hero" : "")}>
               {ordered.map((p) => {
                 const active = data?.current === p.id;
+                if (showHero && active) return null;
                 const official = isOfficialProvider(p);
                 const url = summarizeUrl(p);
                 const { models, has1M, wireApi } = providerModels(tab, p);
                 const l = lat[`${tab}:${p.id}`];
                 const kind = healthKind(tab, p);
                 const streamResult = streamResults[`${tab}:${p.id}`];
+                const hist = latHist[`${tab}:${p.id}`];
                 const selectable = selectableIds.includes(p.id);
                 const checked = selectable && selected.has(p.id);
                 const pProxy = proxyOf(tab, p);
@@ -1205,10 +1376,12 @@ export default function App() {
                       {official ? (
                         <span className="local-state"><span className="d" />本机登录</span>
                       ) : (
-                        <>
-                          <span className={"verdict " + kind}><span className="d" />{healthText(kind)}</span>
+                        <span className={"health " + kind} title={`${healthText(kind)}${hist?.length ? ` · 近 ${hist.length} 次：${hist.map((v) => Math.round(v)).join(" / ")}ms` : ""}`}>
+                          <span className="sr-only">{healthText(kind)}</span>
+                          <Sparkline values={hist} />
+                          <SignalBars kind={kind} />
                           <span className={"chip-lat" + (l?.loading ? " loading" : "")}>{latText(l)}</span>
-                        </>
+                        </span>
                       )}
                     </div>
 
@@ -1273,6 +1446,8 @@ export default function App() {
                 );
               })}
             </div>
+            )}
+            </>
           )}
         </div>
         </>
@@ -1301,17 +1476,26 @@ export default function App() {
           <div className="sb-right">
             {currentName && <span className="si sb-current">生效 · {currentName}</span>}
             {tab !== "grok" && (
-              <label className={"sb-route" + (proxyBusy ? " busy" : "")}>
-                {clientLabel} 路由
+              <div className={"seg" + (proxyBusy ? " busy" : "")} role="group" aria-label={`${clientLabel} 切换模式`}>
                 <button
                   type="button"
-                  className={"switch" + (routedForTab ? " on" : "")}
-                  role="switch"
-                  aria-checked={routedForTab}
-                  aria-label={`${clientLabel} 本地路由`}
-                  onClick={() => toggleRouting(tab)}
-                />
-              </label>
+                  className={routedForTab ? "" : "on"}
+                  aria-pressed={!routedForTab}
+                  onClick={() => { if (routedForTab) toggleRouting(tab); }}
+                  title="直连：直接改写客户端配置文件"
+                >
+                  直连
+                </button>
+                <button
+                  type="button"
+                  className={routedForTab ? "on route" : ""}
+                  aria-pressed={routedForTab}
+                  onClick={() => { if (!routedForTab) toggleRouting(tab); }}
+                  title="本地路由：经 127.0.0.1 转发，运行期间热切换"
+                >
+                  本地路由
+                </button>
+              </div>
             )}
           </div>
         </div>

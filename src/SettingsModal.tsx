@@ -94,14 +94,13 @@ function EnvRepairSection({
   const apps = diag?.apps ?? [];
   return (
     <div className="set-group">
-      <h4>环境自检与修复</h4>
-      <div className="set-row" style={{ display: "block" }}>
-        <div className="set-copy">
-          <div className="d">
-            检测 live 是否残留本地代理占位（127.0.0.1 / 占位密钥）。异常时可一键恢复为直连当前供应商。
-          </div>
-        </div>
-      </div>
+      <h4>
+        环境自检与修复
+        <button type="button" className="h4-action" onClick={refresh} disabled={scanning}>
+          {scanning ? "检测中…" : "重新检测"}
+        </button>
+      </h4>
+      <p className="set-note">检测 live 是否残留本地代理占位（127.0.0.1 / 占位密钥）。异常时可一键恢复为直连当前供应商。</p>
       {apps.map((a) => (
         <div className="set-row" key={a.app}>
           <div>
@@ -124,11 +123,6 @@ function EnvRepairSection({
           )}
         </div>
       ))}
-      <div className="set-row" style={{ display: "block" }}>
-        <button className="adv-toggle" onClick={refresh} disabled={scanning}>
-          {scanning ? "检测中…" : "重新检测"}
-        </button>
-      </div>
     </div>
   );
 }
@@ -509,13 +503,7 @@ export default function SettingsModal({
 
       <div className="set-group">
         <h4>本地路由 · 热切换</h4>
-        <div className="set-row" style={{ display: "block" }}>
-          <div className="set-copy">
-            <div className="d">
-              开启后指向 127.0.0.1:{proxyPort}/&lt;app&gt;，切换供应商无需重启。请求仅在本机转发，不上传。
-            </div>
-          </div>
-        </div>
+        <p className="set-note">开启后指向 127.0.0.1:{proxyPort}/&lt;app&gt;，切换供应商无需重启。请求仅在本机转发，不上传。</p>
         {(["claude", "codex"] as const).map((app) => (
           <div className="set-row" key={app}>
             <div>

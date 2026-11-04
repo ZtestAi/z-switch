@@ -236,8 +236,16 @@ export default function ProviderModal({ app, initial, existingIds, globalProxy, 
     setV1Hint(false);
   }
 
+  // 识别 Claude 5.x 模型名：claude-<family>-5[-minor…] 或 claude-5[-minor]-<family>。
+  // 只看 claude- 后第一个数字段的主版本，避免把 4-5 / 3-5 里的 5 当成 5.x。
+  function isClaude5Model(name: string): boolean {
+    const m = /^claude-(?:[a-z]+-)?(\d+)(?=[-.]|$)/i.exec(name.trim());
+    return m != null && Number(m[1]) >= 5;
+  }
+
   // sonnet/opus/fable 三档：输入框显示裸模型名，[1M] 由独立复选框控制（照 ccsw）。
   // haiku 与主模型不支持 1M，不渲染此复选框。
+  // Claude 5.x 原生 1M，复选框只在填了非 5.x 模型名（或已勾选）时出现。
   function renderOneMRow(
     label: string,
     placeholder: string,
@@ -245,24 +253,28 @@ export default function ProviderModal({ app, initial, existingIds, globalProxy, 
     setValue: (v: string) => void,
   ) {
     const oneM = hasClaudeOneMMarker(value);
+    const bare = stripClaudeOneMMarker(value);
+    const showOneM = oneM || (bare.trim() !== "" && !isClaude5Model(bare));
     return (
       <div className="lvl-row">
         <span className="lvl">{label}</span>
         <ModelPicker
-          value={stripClaudeOneMMarker(value)}
+          value={bare}
           models={fetchedModels}
           ariaLabel={`${label} 默认模型`}
           placeholder={placeholder}
           onChange={(v) => setValue(oneM ? setClaudeOneMMarker(v, true) : stripClaudeOneMMarker(v))}
         />
-        <label className="onem-toggle" title="给模型名追加 [1M]，仅 4.6 等旧模型需要；Claude 5.x 原生 1M，无需勾选">
-          <input
-            type="checkbox"
-            checked={oneM}
-            onChange={(e) => setValue(setClaudeOneMMarker(value, e.target.checked))}
-          />
-          1M
-        </label>
+        {showOneM && (
+          <label className="onem-toggle" title="给模型名追加 [1M] 后缀以启用长上下文，仅 4.6 等旧模型需要；Claude 5.x 原生 1M，无需勾选">
+            <input
+              type="checkbox"
+              checked={oneM}
+              onChange={(e) => setValue(setClaudeOneMMarker(value, e.target.checked))}
+            />
+            1M
+          </label>
+        )}
       </div>
     );
   }
@@ -515,12 +527,20 @@ export default function ProviderModal({ app, initial, existingIds, globalProxy, 
               {app === "claude" ? (
                 <>
                   <div className="field">
-                    <label>
-                      API Key 字段
-                    </label>
-                    <div className="seg-mini" style={{ marginBottom: 8 }}>
-                      <button className={keyField === "ANTHROPIC_AUTH_TOKEN" ? "on" : ""} onClick={() => setKeyField("ANTHROPIC_AUTH_TOKEN")}>ANTHROPIC_AUTH_TOKEN</button>
-                      <button className={keyField === "ANTHROPIC_API_KEY" ? "on" : ""} onClick={() => setKeyField("ANTHROPIC_API_KEY")}>ANTHROPIC_API_KEY</button>
+                    {/* 不用 <label> 包 select，否则点「API Key」文字会聚焦到下拉而不是密钥框 */}
+                    <div className="label-row">
+                      <span>API Key</span>
+                      {/* 写入哪个环境变量：绝大多数中转站用 AUTH_TOKEN，放在标签右侧的小下拉里，不抢主流程 */}
+                      <select
+                        className="label-select mono"
+                        value={keyField}
+                        onChange={(e) => setKeyField(e.target.value as "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY")}
+                        aria-label="API Key 写入的环境变量"
+                        title="写入 settings.json env 的变量名"
+                      >
+                        <option value="ANTHROPIC_AUTH_TOKEN">ANTHROPIC_AUTH_TOKEN</option>
+                        <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
+                      </select>
                     </div>
                     <SecretInput value={apiKey} onChange={setApiKey} />
                   </div>
@@ -535,21 +555,25 @@ export default function ProviderModal({ app, initial, existingIds, globalProxy, 
                     />
                   </div>
                   <div className="field">
-                    <label>默认模型（按级别覆盖，可留空）</label>
-                    <div className="lvl-row">
-                      <span className="lvl">Haiku</span>
-                      <ModelPicker
-                        value={haiku}
-                        models={fetchedModels}
-                        ariaLabel="Haiku 默认模型"
-                        placeholder="轻量 / 快速模型"
-                        onChange={setHaiku}
-                      />
+                    <label>
+                      各档默认模型
+                      <span className="desc">按级别覆盖，可留空</span>
+                    </label>
+                    <div className="lvl-grid">
+                      <div className="lvl-row">
+                        <span className="lvl">Haiku</span>
+                        <ModelPicker
+                          value={haiku}
+                          models={fetchedModels}
+                          ariaLabel="Haiku 默认模型"
+                          placeholder="轻量 / 快速"
+                          onChange={setHaiku}
+                        />
+                      </div>
+                      {renderOneMRow("Sonnet", "默认主力", sonnet, setSonnet)}
+                      {renderOneMRow("Opus", "复杂任务", opus, setOpus)}
+                      {renderOneMRow("Fable", "自主任务", fable, setFable)}
                     </div>
-                    {renderOneMRow("Sonnet", "默认主力模型", sonnet, setSonnet)}
-                    {renderOneMRow("Opus", "最强 / 复杂任务模型", opus, setOpus)}
-                    {renderOneMRow("Fable", "前沿 / 自主任务模型", fable, setFable)}
-                    <div className="hint">Claude 5.x 系列原生支持 1M 上下文，无需勾选 1M；该选项仅用于 4.6 等需要 [1M] 后缀才启用长上下文的模型。</div>
                   </div>
                 </>
               ) : app === "grok" ? (
@@ -620,6 +644,9 @@ export default function ProviderModal({ app, initial, existingIds, globalProxy, 
                   </div>
                   <div className="field">
                     <label>自定义 env（其它环境变量）</label>
+                    <div className="hint" style={{ marginBottom: 8 }}>
+                      `env` 内的变量按供应商保存，切换时整体替换：插件或手工写进 settings.json `env` 的变量会跟随「切换离开时生效的那张卡片」，切到别的卡片后暂时不生效，切回即恢复。需要跨供应商共用的变量请在每张卡片里都填一份。
+                    </div>
                     {rows.map((r, i) => (
                       <div className="kv-row" key={i}>
                         <input className="mono" placeholder="KEY" value={r.key}
