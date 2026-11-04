@@ -41,6 +41,7 @@ fn backup_flag(root: &Root) -> bool {
 /// - 直连模式：backfill 旧项 → 写目标 live → 更新 current。
 /// - 代理模式：中转站之间只热切换内存 target；官方账号保持客户端直连，
 ///   在官方账号与中转站跨类型切换时才重写对应 app 的 live。
+///
 /// 切换/恢复后按需同步 VS Code 扩展放行标记（`~/.claude/config.json` 的 primaryApiKey）。
 /// best-effort：仅 claude 且用户开了「应用到插件」开关时生效，失败只记日志、不影响切换本身。
 fn sync_claude_plugin_after_switch(plugin_on: bool, app: &str, target_is_official: bool) {
@@ -56,6 +57,7 @@ fn sync_claude_plugin_after_switch(plugin_on: bool, app: &str, target_is_officia
 /// - 官方账号 → 桌面版退回 1p；
 /// - 第三方 + 代理在跑 → 网关指向本地 `/claude`（复用 claude 代理目标，纯透传）；
 /// - 第三方 + 代理关 → 网关直连供应商自己的地址。
+///
 /// best-effort：失败只记日志，绝不阻断切换本身。
 fn sync_claude_desktop_after_switch(
     desktop_on: bool,

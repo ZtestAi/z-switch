@@ -78,8 +78,13 @@ fn to_status(manifest: &Manifest) -> OriginalConfigStatus {
 /// 仅在快照不存在时创建一次。返回 true 表示本次刚刚创建。
 pub fn capture_once() -> Result<bool, String> {
     if manifest_path().exists() {
-        load_manifest()?;
-        return Ok(false);
+        match load_manifest() {
+            Ok(_) => return Ok(false),
+            Err(e) => {
+                rebuild_manifest_from_snapshots(&e)?;
+                return Ok(false);
+            }
+        }
     }
 
     let manifest = Manifest {
@@ -96,6 +101,40 @@ pub fn capture_once() -> Result<bool, String> {
     };
     config::write_json_file(&manifest_path(), &manifest)?;
     Ok(true)
+}
+
+/// manifest.json 损坏但快照文件还在：把坏文件挪到一边，按现存快照重建清单。
+/// 否则每次启动都会报「保存原始配置失败」，首启导入永远不跑，原始配置也永远恢复不了。
+/// 快照文件是否存在就是首启时该配置是否存在（capture_file 只在源文件存在时落盘），
+/// 所以重建是忠实的。一个快照都没有时不敢重建（无法区分「首启确实没配置」和「快照丢了」）。
+fn rebuild_manifest_from_snapshots(parse_error: &str) -> Result<(), String> {
+    const SNAPSHOTS: [&str; 4] = [
+        "claude-settings.json",
+        "codex-auth.json",
+        "codex-config.toml",
+        "grok-config.toml",
+    ];
+    if !SNAPSHOTS.iter().any(|name| snapshot_path(name).exists()) {
+        return Err(format!("原始配置清单损坏且没有快照文件: {parse_error}"));
+    }
+    let broken = dir().join(format!("manifest.broken-{}.json", now_millis()));
+    fs::rename(manifest_path(), &broken)
+        .map_err(|e| format!("移走损坏的 manifest 失败: {e}"))?;
+    eprintln!(
+        "[z-switch] 原始配置清单损坏（{parse_error}），已移至 {}，按现存快照重建",
+        broken.display()
+    );
+    let grok_snapshot = snapshot_path("grok-config.toml").exists();
+    let manifest = Manifest {
+        version: 1,
+        captured_at: now_millis(),
+        claude_settings_existed: snapshot_path("claude-settings.json").exists(),
+        codex_auth_existed: snapshot_path("codex-auth.json").exists(),
+        codex_config_existed: snapshot_path("codex-config.toml").exists(),
+        grok_config_existed: grok_snapshot,
+        grok_captured: grok_snapshot,
+    };
+    config::write_json_file(&manifest_path(), &manifest)
 }
 
 /// 升级补采：老装机的 manifest 早在 grok 支持之前生成，不含 grok 快照。
@@ -156,7 +195,7 @@ pub fn restore_app(app: &str) -> Result<(), String> {
         "codex" => {
             let auth_path = config::get_codex_auth_path();
             let config_path = config::get_codex_config_path();
-            let old_auth = fs::read(&auth_path).ok();
+            let old_auth = live::read_for_rollback(&auth_path)?;
 
             apply_file(&auth_path, "codex-auth.json", manifest.codex_auth_existed)?;
             if let Err(error) = apply_file(
@@ -174,18 +213,31 @@ pub fn restore_app(app: &str) -> Result<(), String> {
                 }
                 return Err(format!("恢复 config.toml 失败，auth.json 已回滚：{error}"));
             }
+            // 两个文件已经恢复完成，后面的修补是 best-effort：失败只记日志，
+            // 不能返回 Err，否则调用方会以为没恢复、不更新 current，store 与 live 就对不上了。
             // 原始配置可能来自 Codex 移除 chat 协议之前，恢复后顺带修正，否则 Codex 无法启动。
             // 恢复前已整体备份过，这里不再重复备份。
-            live::repair_codex_live_wire_api(false)?;
+            if let Err(e) = live::repair_codex_live_wire_api(false) {
+                eprintln!("[z-switch] 恢复 Codex 原始配置后修正 wire_api 失败: {e}");
+            }
             // 原始配置不含 z-switch 注入的网络代理：移除 ~/.codex/.env 托管区块，保留用户自己的行。
-            crate::netproxy::write_codex_env(None, false)?;
+            if let Err(e) = crate::netproxy::write_codex_env(None, false) {
+                eprintln!("[z-switch] 恢复 Codex 原始配置后清理 .env 代理区块失败: {e}");
+            }
             Ok(())
         }
-        "grok" => apply_file(
-            &config::get_grok_config_path(),
-            "grok-config.toml",
-            manifest.grok_config_existed,
-        ),
+        "grok" => {
+            // 老 manifest 还没补采 grok 快照时 grok_config_existed 是默认 false，
+            // 照着恢复会把用户现有的 ~/.grok/config.toml 删掉，必须拒绝。
+            if !manifest.grok_captured {
+                return Err("尚未保存 Grok 原始配置（升级后首次启动才会补采）".to_string());
+            }
+            apply_file(
+                &config::get_grok_config_path(),
+                "grok-config.toml",
+                manifest.grok_config_existed,
+            )
+        }
         other => Err(format!("未知应用: {other}")),
     }
 }
@@ -265,6 +317,53 @@ mod tests {
         );
         assert!(!codex_auth.exists());
         assert!(!codex_config.exists());
+    }
+
+    #[test]
+    fn restore_grok_refuses_before_grok_snapshot_is_captured() {
+        let _home = TestHome::new();
+        let dir = dir();
+        fs::create_dir_all(&dir).unwrap();
+        // 老 manifest：没有 grok 字段 → grok_captured 默认 false
+        fs::write(
+            manifest_path(),
+            br#"{"version":1,"capturedAt":1,"claudeSettingsExisted":false,
+                 "codexAuthExisted":false,"codexConfigExisted":false}"#,
+        )
+        .unwrap();
+        let grok_path = config::get_grok_config_path();
+        fs::create_dir_all(grok_path.parent().unwrap()).unwrap();
+        fs::write(&grok_path, b"[endpoints]\nmodels_base_url = \"https://x/v1\"\n").unwrap();
+
+        // 不能把用户现有的 grok 配置当成「首启不存在」删掉
+        assert!(restore_app("grok").is_err());
+        assert!(grok_path.exists());
+    }
+
+    #[test]
+    fn corrupt_manifest_is_rebuilt_from_existing_snapshots() {
+        let _home = TestHome::new();
+        let claude_path = config::get_claude_settings_path();
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        fs::write(&claude_path, b"{\"env\":{\"KEY\":\"original\"}}").unwrap();
+        assert!(capture_once().unwrap());
+
+        // manifest 被截断损坏，但快照文件还在
+        fs::write(manifest_path(), b"{\"version\":1,\"captured").unwrap();
+        assert!(!capture_once().unwrap());
+        let status = status();
+        assert!(status.captured);
+        assert!(status.claude_had_config);
+        assert!(!status.codex_had_config);
+        assert!(fs::read_dir(dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("manifest.broken-")));
+
+        // 重建后仍能恢复
+        fs::write(&claude_path, b"changed").unwrap();
+        restore_app("claude").unwrap();
+        assert_eq!(fs::read(&claude_path).unwrap(), b"{\"env\":{\"KEY\":\"original\"}}");
     }
 
     #[test]

@@ -57,10 +57,9 @@ pub fn apply_onboarding_completed(enabled: bool) -> Result<(), String> {
     let mut obj = read_obj_or_empty(&path)?;
     if enabled {
         obj.insert("hasCompletedOnboarding".into(), Value::Bool(true));
-    } else if obj.remove("hasCompletedOnboarding").is_none() {
-        if !path.exists() {
-            return Ok(());
-        }
+    } else if obj.remove("hasCompletedOnboarding").is_none() && !path.exists() {
+        // 本来就没有该键也没有文件：不要凭空创建 ~/.claude.json
+        return Ok(());
     }
     config::write_json_file(&path, &Value::Object(obj))
 }

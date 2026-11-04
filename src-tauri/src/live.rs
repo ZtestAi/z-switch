@@ -167,6 +167,16 @@ fn read_codex_live() -> (Option<Value>, Option<String>) {
     (auth, cfg)
 }
 
+/// 读文件做回滚快照：不存在 → None；其它读取错误必须报错而不是当成「原本没有」，
+/// 否则回滚分支会把一个确实存在的文件删掉。
+pub(crate) fn read_for_rollback(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取 {} 失败: {e}", path.display())),
+    }
+}
+
 /// 双文件原子写：先 auth.json 后 config.toml，config 失败回滚 auth。
 fn write_codex_live(auth: &Value, config_text: &str, backup: bool) -> Result<(), String> {
     let auth_path = config::get_codex_auth_path();
@@ -176,7 +186,7 @@ fn write_codex_live(auth: &Value, config_text: &str, backup: bool) -> Result<(),
         backup_file(&cfg_path, "codex-config");
     }
 
-    let old_auth = fs::read(&auth_path).ok();
+    let old_auth = read_for_rollback(&auth_path)?;
     config::write_json_file(&auth_path, auth)?;
 
     if let Err(e) = config::write_text_file(&cfg_path, config_text) {
@@ -212,27 +222,42 @@ fn write_codex_live_with_env(
 /// 移除当前第三方 model_provider 及其配置表，保留 MCP、沙箱、历史等公共配置。
 /// 官方账号使用 Codex 内置 OpenAI provider，不应该携带中转 base_url。
 fn sanitize_codex_official_config(config_text: &str) -> String {
+    /// 取 TOML 标量的裸值：去掉引号与行尾注释（`"relay" # 备注` → `relay`）。
+    fn toml_scalar(value: &str) -> &str {
+        let value = value.trim();
+        if let Some(rest) = value.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else if let Some(rest) = value.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or("")
+        } else {
+            value.split('#').next().unwrap_or("").trim()
+        }
+    }
     fn model_provider_value(line: &str) -> Option<&str> {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             return None;
         }
         let (key, value) = trimmed.split_once('=')?;
-        (key.trim() == "model_provider").then_some(value.trim())
+        (key.trim() == "model_provider").then(|| toml_scalar(value))
     }
 
+    // 只认顶层（第一个 [table] 之前）的 model_provider；[profiles.*] 里的是别的含义。
     let provider_id = config_text
         .lines()
+        .take_while(|line| !line.trim().starts_with('['))
         .find_map(model_provider_value)
-        .map(|value| value.trim_matches(['\"', '\'']).to_string())
+        .map(str::to_string)
         .filter(|value| !value.is_empty() && value != "openai");
 
     let mut result = Vec::new();
     let mut skip_provider_table = false;
+    let mut top_level = true;
     for line in config_text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let section = trimmed[1..trimmed.len() - 1].replace(['\"', '\''], "");
+            top_level = false;
+            let section = trimmed[1..trimmed.len() - 1].replace(['"', '\''], "");
             skip_provider_table = provider_id.as_ref().is_some_and(|id| {
                 let provider_section = format!("model_providers.{id}");
                 section == provider_section || section.starts_with(&(provider_section + "."))
@@ -244,7 +269,7 @@ fn sanitize_codex_official_config(config_text: &str) -> String {
         if skip_provider_table {
             continue;
         }
-        if model_provider_value(trimmed).is_some() {
+        if top_level && model_provider_value(trimmed).is_some() {
             continue;
         }
         result.push(line);
@@ -458,9 +483,19 @@ pub fn backfill(app: &str, provider: &mut Provider, managed: &[String]) {
                 }
                 obj.insert("auth".into(), serde_json::json!({}));
             } else if let Some(auth) = auth {
-                let key = auth
+                // live 里没有非空的 OPENAI_API_KEY（例如用户刚 `codex login`，auth.json 被
+                // 改写成 OAuth 材料）时保留卡片原有密钥，不能用空值把中转站密钥覆盖掉。
+                let live_key = auth
                     .get("OPENAI_API_KEY")
-                    .cloned()
+                    .and_then(Value::as_str)
+                    .filter(|key| !key.trim().is_empty())
+                    .map(|key| Value::String(key.to_string()));
+                let key = live_key
+                    .or_else(|| {
+                        obj.get("auth")
+                            .and_then(|stored| stored.get("OPENAI_API_KEY"))
+                            .cloned()
+                    })
                     .unwrap_or(Value::String(String::new()));
                 obj.insert("auth".into(), serde_json::json!({ "OPENAI_API_KEY": key }));
             }
@@ -567,20 +602,13 @@ pub fn import_codex() -> Option<Provider> {
     }
     let cfg = migrate_codex_wire_api(&cfg).unwrap_or(cfg);
     // 从 config.toml 抓 base_url / wire_api 做元数据与命名（best-effort 正则式扫描）
-    let base = cfg
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("base_url"))
-        .and_then(|r| r.split('"').nth(1))
-        .map(|s| s.to_string());
+    let base = crate::store::toml_string(&cfg, "base_url");
     // 没有第三方 base_url 说明当前是 Codex 官方登录/默认配置，交给内置
     // 官方账号卡片管理，绝不能把 OAuth auth.json 导入普通供应商。
-    let base = base.filter(|value| !value.trim().is_empty())?;
-    let wire = cfg
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("wire_api"))
-        .and_then(|r| r.split('"').nth(1))
-        .unwrap_or("responses")
-        .to_string();
+    let base = Some(base).filter(|value| !value.trim().is_empty())?;
+    let wire = Some(crate::store::toml_string(&cfg, "wire_api"))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "responses".to_string());
     let name = host_of(&base).unwrap_or_else(|| "导入的 Codex 供应商".to_string());
     let key = auth
         .as_ref()
@@ -608,11 +636,7 @@ pub fn import_grok() -> Option<Provider> {
         return None;
     }
     // 从 [endpoints] 抓 models_base_url 做命名；无 base_url 视为无意义配置。
-    let base = cfg
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("models_base_url"))
-        .and_then(|r| r.split('"').nth(1))
-        .map(|s| s.to_string())
+    let base = Some(crate::store::toml_string(&cfg, "models_base_url"))
         .filter(|value| !value.trim().is_empty())?;
     let name = host_of(&base).unwrap_or_else(|| "导入的 Grok 供应商".to_string());
     Some(Provider {
@@ -647,6 +671,25 @@ command = "docs"
         assert!(!output.contains("relay.example"));
         assert!(output.contains("model = \"gpt-5\""));
         assert!(output.contains("[mcp_servers.docs]"));
+    }
+
+    #[test]
+    fn official_codex_config_handles_comments_and_profile_tables() {
+        // 行尾注释不能让 provider id 识别失败；[profiles.*] 里的 model_provider 不是顶层选择器，要保留
+        let input = r#"model_provider = "relay" # 我的中转
+model = "gpt-5"
+
+[model_providers.relay]
+base_url = "https://relay.example/v1"
+
+[profiles.work]
+model_provider = "openai"
+"#;
+        let output = sanitize_codex_official_config(input);
+        assert!(!output.contains("relay.example"));
+        assert!(!output.contains("model_provider = \"relay\""));
+        assert!(output.contains("[profiles.work]\nmodel_provider = \"openai\""));
+        assert!(output.contains("model = \"gpt-5\""));
     }
 
     #[test]

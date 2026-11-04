@@ -217,11 +217,18 @@ impl Root {
                 data.order.insert(0, official_id.clone());
                 changed = true;
             }
+            let order_len = data.order.len();
             data.order.retain(|id| data.providers.contains_key(id));
+            if data.order.len() != order_len {
+                changed = true;
+            }
+            // current = None 是刻意保留的状态（恢复原始配置 / 删除当前项后「不由 z-switch 管理」），
+            // 不能替用户改回官方账号：否则下次启动会把官方基线写进 live，覆盖掉刚恢复的配置。
+            // 这里只修复指向已不存在供应商的悬空 id。
             if data
                 .current
                 .as_ref()
-                .is_none_or(|id| !data.providers.contains_key(id))
+                .is_some_and(|id| !data.providers.contains_key(id))
             {
                 data.current = Some(official_id);
                 changed = true;
@@ -496,7 +503,8 @@ fn local_active_relay<'a>(local: &'a Root, app: &str) -> Option<&'a Provider> {
 }
 
 /// 取 TOML 文本里第一处 `key = "value"` 的值（仅用于概要展示）。
-fn toml_string(text: &str, key: &str) -> String {
+/// 取 TOML 文本里第一条 `key = "value"` 的 value（best-effort 扫描，不解析整份 TOML）。
+pub(crate) fn toml_string(text: &str, key: &str) -> String {
     text.lines()
         .find_map(|line| {
             line.trim()
@@ -601,7 +609,14 @@ pub fn load() -> Root {
     if path.exists() {
         match config::read_json_file::<Root>(&path) {
             Ok(root) => return root,
-            Err(e) => log_warn(&format!("providers.json 解析失败，改用空数据: {e}")),
+            Err(e) => {
+                // 解析失败就用空数据覆盖会把所有供应商和密钥一起抹掉；先把坏文件备份到
+                // backups/，用户还能手工找回。
+                crate::live::backup_file(&path, "providers-unreadable");
+                log_warn(&format!(
+                    "providers.json 解析失败，已备份到 backups/ 后改用空数据: {e}"
+                ));
+            }
         }
     }
     let root = Root::default_seeded();
@@ -634,6 +649,27 @@ mod tests {
             assert_eq!(data.order.first().map(String::as_str), Some(id));
             assert!(is_official_provider(&data.providers[id]));
         }
+    }
+
+    #[test]
+    fn ensure_official_keeps_explicit_none_but_fixes_dangling_current() {
+        // 恢复原始 / 删除当前项后 current = None 是刻意状态，启动时不能改回官方账号
+        let mut root = Root::default_seeded();
+        root.apps.get_mut("claude").unwrap().current = None;
+        assert!(!root.ensure_official_providers());
+        assert_eq!(root.apps["claude"].current, None);
+
+        // 指向已不存在供应商的悬空 id 才需要修复
+        let mut root = Root::default_seeded();
+        {
+            let data = root.apps.get_mut("codex").unwrap();
+            data.current = Some("ghost".into());
+            data.order.push("ghost".into());
+        }
+        assert!(root.ensure_official_providers());
+        let data = &root.apps["codex"];
+        assert_eq!(data.current.as_deref(), Some(CODEX_OFFICIAL_PROVIDER_ID));
+        assert!(!data.order.iter().any(|id| id == "ghost"));
     }
 
     #[test]
